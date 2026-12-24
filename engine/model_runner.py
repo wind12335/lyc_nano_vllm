@@ -54,7 +54,13 @@ class ModelRunner:
             self.capture_cudagraph()
 
         # 还原全局默认
-        torch.set_default_device("cpu")  #不还原的话，引擎之后在 rank0 new 的普通张量会误落到 GPU
+        # 优化步骤 3：原版这里是 torch.set_default_device("cpu")。
+        # torch.set_default_device 不管传什么都会挂上一个"设备上下文"拦截模式（DeviceContext），即使传的是 "cpu"。
+        # 之后每一次 torch 的 Python 调用（view / reshape / empty_like / linear …）都要多走一层 __torch_function__：
+        # 实测一个 decode 步因此多了约 15 万次调用，x.view 从 1.85 µs 变成 3.84 µs。PyTorch 文档里也写了它
+        # "imposes a slight performance cost on every Python call to the torch API"。
+        # 传 None 是退出这个模式，默认设备回到 cpu；之后再新建的普通张量仍然落在 CPU 上，和原版的意图一致。
+        torch.set_default_device(None)
         torch.set_default_dtype(default_dtype)
 
         # tp > 1 下，shm主从协议
@@ -221,6 +227,7 @@ class ModelRunner:
         # pin_memory 锁页：DMA 引擎按物理地址直接搬数据，而普通内存的物理页会被 OS 换出/迁移（地址会变），所以需要把数据搬到pin_memory锁页内存
         # non_blocking=True 异步上传。.cuda() 是 CPU→GPU 拷贝；默认（False）CPU 线程站在原地等拷完才走；True = 把活交给 DMA 引擎后立即返回，
         # CPU 接着干别的（后面 launch 的 kernel 在同一条 stream 上自动排在拷贝之后，不会读到没传完的数据）
+        pf_seqlens_q_list, pf_seqlens_k_list = list(pf_seqlens_q), list(pf_seqlens_k)   # 优化步骤 4：拷上 GPU 之前先留一份 CPU 列表
         input_ids = torch.tensor(input_ids, dtype =torch.int64, pin_memory=True).cuda(non_blocking=True)
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True) #[Σseqlen_q]
         pf_seqlens_q = torch.tensor(pf_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True) #[B+1]
@@ -228,7 +235,9 @@ class ModelRunner:
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         set_context(prefill_is=True, pf_seqlens_q=pf_seqlens_q, pf_seqlens_k=pf_seqlens_k,
                     max_seqlen_q=max_seqlen_q, max_seqlen_k=max_seqlen_k, slot_mapping=slot_mapping,
-                    context_len=None, block_tables=block_tables) #None??
+                    context_len=None, block_tables=block_tables,
+                    # 优化步骤 4：把 Python 列表也存进 context，attention 每层直接用列表，不用再 .tolist() 去 GPU 上取
+                    pf_seqlens_q_list=pf_seqlens_q_list, pf_seqlens_k_list=pf_seqlens_k_list)
         return input_ids, positions
         
 
@@ -275,9 +284,14 @@ class ModelRunner:
     
     @torch.inference_mode() #推理专用：跳过梯度记账（省显存省时间；装饰器形式开启，整个方法内生效）
     def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, prefill_is: bool):
-        if prefill_is or self.enforce_eager or input_ids.size(0) > 512:
-            #三种情况走朴素 eager：①prefill（图只录了 decode 形状：1 个 token/条）②用户点名 enforce_eager
-                        #③批超过最大档 512（没有更大的图可放）。
+        # 优化步骤 5：decode 走 HIP Graph。原版就写好了这条路径，但从没跑通过——图捕获期间 attention 里每层都有一次
+        # context.context_len.tolist()（GPU→CPU 同步），而捕获期间是不允许同步的。步骤 2 把 decode attention 换成
+        # _paged_decode_kernel 之后，被捕获的前向里不再有任何同步和依赖张量数值的 Python 逻辑，这条路径才第一次能跑。
+        # 这里只改了原版的两处：①"批超过最大档"的判断从写死的 512 改成实际的档位表；②加了 graphs 还没建时的守卫。
+        if (prefill_is or self.enforce_eager or getattr(self, "graphs", None) is None
+                or input_ids.size(0) > self.graph_bs[-1]):
+            #三种情况走朴素 eager：①prefill（图只录了 decode 形状：1 个 token/条）②用户点名 enforce_eager 或 TP>1
+                        #③批超过最大档（没有更大的图可放）。
             #model() 跑完 28 层 → 隐状态 [Σtok,1024]；compute_logits 取"每条最后一个位置"过 lm_head → logits [B,151936]
             return self.model.compute_logits(self.model(input_ids, positions))
         else:
@@ -314,39 +328,62 @@ class ModelRunner:
     
     @torch.inference_mode()
     def capture_cudagraph(self):
+        # 优化步骤 5（相对原版改了 4 处，其余保持原样）：
+        #   ① TP>1 时不录图：RowParallelLinear.forward 里有 dist.all_reduce，集合通信能不能录进 HIP Graph 在这张卡上没验证过
+        #   ② 预热/捕获期间的 slot_mapping 填 -1 而不是 0：填 0 的话预热那几次前向会把假的 K/V 写进 KV 池的 0 号块
+        #   ③ 正式捕获之前，先在"捕获要用的那条旁路 stream"上整体预热几遍
+        #      （PyTorch 文档的要求：一些库的惰性初始化不能发生在捕获期间，也不能发生在默认 stream 上）
+        #   ④ run_model 里回放分支的判断条件（见上）
+        if self.world_size > 1:
+            self.enforce_eager = True
+            return
+        # 优化步骤 6：录图模式下 decode attention 用 split-K 版（见 attention.py 里的说明）
+        from lyc_nanovllm.layers import attention as _attn
+        _attn.SPLIT_K_ENABLED = True
         config = self.config
         hf_config = config.hf_config
         max_bs = min(self.config.max_seqs_num, 512) #一次处理的最大序列数
         max_num_blocks = (config.max_model_len + self.block_size - 1) // self.block_size #一条序列最多占的块数 (4096+255)//256=16
 
         #以下 6 块静态缓冲区（此刻 default device=cuda，全落在 GPU）：
-        input_ids = torch.zeros(max_bs, dtype=torch.int64) 
+        input_ids = torch.zeros(max_bs, dtype=torch.int64)
         positions = torch.zeros(max_bs, dtype=torch.int64) #[512]
-        slot_mapping = torch.zeros(max_bs, dtype=torch.int32) #[512]
+        slot_mapping = torch.full((max_bs,), -1, dtype=torch.int32) #[512]   # ② -1 = 无效槽：store_kvcache_kernel 见到就跳过
         context_lens = torch.zeros(max_bs, dtype=torch.int32) #[512]
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32) #[512,16] int32 = 32KiB（16=上面算的最大块数）
         outputs = torch.zeros(max_bs, hf_config.hidden_size) #[512,1024] bf16 = 1MiB
 
-        # ???
         self.graph_bs = [1,2,4,8] + list(range(16,max_bs + 1, 16))
-        #档位表 36 档：小批 [1,2,4,8] 加密（decode 常态就是小批，档距小 padding 浪费才小）；
+        #档位表：小批 [1,2,4,8] 加密（decode 常态就是小批，档距小 padding 浪费才小）；
 
         self.graphs = {}
         self.graph_pool = None #图内存池（先 None，第一张图创建后取出给全员共用）
 
-        for bs in reversed(self.graph_bs): #倒着取从512 -> 1
+        # ③ 在旁路 stream 上整体预热（用最大的档，把所有 kernel 的编译和库的初始化都触发掉）
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            set_context(prefill_is=False, slot_mapping=slot_mapping, context_len=context_lens,
+                        block_tables=block_tables)
+            for _ in range(3):
+                outputs[:] = self.model(input_ids, positions)
+            reset_context()
+        torch.cuda.current_stream().wait_stream(side)
+        torch.cuda.synchronize()
+
+        for bs in reversed(self.graph_bs): #倒着取，从最大的档开始
             graph = torch.cuda.CUDAGraph()
 
-            # 塞的全是假的，只有各张量形状与实际运行时一致，但全0，只是为了录计算图
+            # 塞的全是假的，只有各张量形状与实际运行时一致，但全0（slot 是 -1），只是为了录计算图
             set_context(prefill_is=False, slot_mapping=slot_mapping[:bs], context_len=context_lens[:bs],
                     block_tables=block_tables[:bs])
-            #每档录之前先真跑一遍：让 kernel 编译、显存分配都在"正常模式"下完成——执行过程也全是假张量
-            outputs[:bs] = self.model(input_ids[:bs], positions[:bs]) 
+            #每档录之前先真跑一遍：让这一档形状下的显存分配都在"正常模式"下完成——执行过程也全是假张量
+            outputs[:bs] = self.model(input_ids[:bs], positions[:bs])
             with torch.cuda.graph(graph, self.graph_pool):
                 # 正式开始录
-                outputs[:bs] = self.model(input_ids[:bs], positions[:bs]) 
+                outputs[:bs] = self.model(input_ids[:bs], positions[:bs])
             if self.graph_pool is None:
-                self.graph_pool = graph.pool() #第一张图的内存池存下来，给后面 35 张共用
+                self.graph_pool = graph.pool() #第一张图的内存池存下来，给后面所有图共用
             self.graphs[bs] = graph
             torch.cuda.synchronize()  #每录完一张等 GPU 干完再录下一张（录制期间的发射是异步记的，先落地）
             reset_context()

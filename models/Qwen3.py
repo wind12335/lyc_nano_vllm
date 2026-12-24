@@ -7,7 +7,7 @@ from lyc_nanovllm.layers.activation import SiluAndMul
 from lyc_nanovllm.layers.attention import Attention
 from lyc_nanovllm.layers.layernorm import RMSNorm
 from lyc_nanovllm.layers.linear import QKVParallelLinear, MergedColumnParallelLinear, RowParallelLinear
-from lyc_nanovllm.layers.rotary_embedding import get_rope
+from lyc_nanovllm.layers.rotary_embedding import get_rope, fused_qk_norm_rope
 # embed/lm_head 用现成件：TP=1 下参考的 VocabParallelEmbedding/ParallelLMHead 就坍缩成它们
 
 class Qwen3Attention(nn.Module):  # 这些是默认值，实际随传参而变
@@ -61,9 +61,11 @@ class Qwen3Attention(nn.Module):  # 这些是默认值，实际随传参而变
         k = k.view(-1, self.num_kv_heads, self.head_dims)
         v = v.view(-1, self.num_kv_heads, self.head_dims)
         if not self.qkv_bias:
-            q = self.q_norm(q)
-            k = self.k_norm(k)
-        q, k = self.rotary_emb(positions, q, k)
+            # 优化步骤 1：q_norm + k_norm + rotary_emb 三次函数调用合成一个 Triton kernel
+            q, k = fused_qk_norm_rope(q, k, positions, self.rotary_emb.cos_sin_cache,
+                                      self.q_norm.weight, self.k_norm.weight, self.q_norm.eps)
+        else:
+            q, k = self.rotary_emb(positions, q, k)
         o = self.attn(q, k, v)
         # # [M, 16, 128] → [M, 2048] flatten(起, 止) = 把第 1 维到最后一维压成一维：16×128 → 2048
         output = self.o_proj(o.flatten(1,-1)) 

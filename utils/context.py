@@ -48,15 +48,23 @@ class Context:
     context_len : torch.Tensor | None = None #B 个元素、每条序列的长度：[256,256,512]（3个序列长度分别为256、256、512）
     block_tables: torch.Tensor | None = None #B×max_blocks 矩阵、每条序列的块号表（详见文件头契约备忘）
 
+    # ---- 优化步骤 4 新增：上面两个 pf_seqlens 的"Python 列表版"，由 prepare_prefill 在把列表拷上 GPU 之前顺手存下来 ----
+    # 原版每层都要 context.pf_seqlens_q.tolist()：这是一次 GPU→CPU 同步，一个 prefill 步要做 28 层 × 2 次 = 56 次，
+    # 每次 CPU 都得停下来等 GPU 把前面的 kernel 跑完。其实这两个值 CPU 本来就有，没必要再去 GPU 上取。
+    pf_seqlens_q_list: list | None = None
+    pf_seqlens_k_list: list | None = None
+
 _THECONTEXT = Context()
 
 
 def get_context():
     return _THECONTEXT
 
-def set_context(prefill_is, pf_seqlens_q=None, pf_seqlens_k=None, max_seqlen_q=0, max_seqlen_k=0, slot_mapping=None, context_len=None, block_tables=None):
+def set_context(prefill_is, pf_seqlens_q=None, pf_seqlens_k=None, max_seqlen_q=0, max_seqlen_k=0, slot_mapping=None, context_len=None, block_tables=None,
+                pf_seqlens_q_list=None, pf_seqlens_k_list=None):
     global _THECONTEXT
-    _THECONTEXT = Context(prefill_is, pf_seqlens_q, pf_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, context_len, block_tables)
+    _THECONTEXT = Context(prefill_is, pf_seqlens_q, pf_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, context_len, block_tables,
+                          pf_seqlens_q_list=pf_seqlens_q_list, pf_seqlens_k_list=pf_seqlens_k_list)
 
 def reset_context():
     global _THECONTEXT
